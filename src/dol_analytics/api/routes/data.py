@@ -357,6 +357,89 @@ async def get_updated_cases(
         raise HTTPException(status_code=500, detail=f"Error retrieving updated cases: {str(e)}")
 
 
+# Employer aggregate stats for static employer pages (frontend build). Aggregates only,
+# no case numbers, so the reCAPTCHA-protected case endpoints stay the only case-level access.
+EMPLOYER_STATS_CACHE_TIMEOUT = 6 * 3600
+employer_stats_cache: Dict[int, Tuple[datetime, Dict[str, Any]]] = {}
+
+EMPLOYER_STATS_SQL = """
+WITH base AS (
+  SELECT UPPER(TRIM(TRAILING '.' FROM TRIM(employer_name))) AS k, employer_name, employer_first_letter,
+         submit_date, status, NULLIF(TRIM(job_title), '') AS job_title
+  FROM perm_cases
+  WHERE submit_date >= '2024-03-01' AND employer_name IS NOT NULL
+),
+emp AS (
+  SELECT k,
+    MODE() WITHIN GROUP (ORDER BY employer_name) AS name,
+    MODE() WITHIN GROUP (ORDER BY employer_first_letter) AS first_letter,
+    COUNT(*) AS total,
+    COUNT(*) FILTER (WHERE status = 'CERTIFIED') AS certified,
+    COUNT(*) FILTER (WHERE status = 'DENIED') AS denied,
+    COUNT(*) FILTER (WHERE status = 'WITHDRAWN') AS withdrawn,
+    COUNT(*) FILTER (WHERE status IN ('ANALYST REVIEW', 'IN PROCESS', 'APPLICATION ON HOLD', 'RFI ISSUED', 'SUPERVISED RECRUITMENT')) AS pending,
+    MIN(submit_date)::date AS first_submit,
+    MAX(submit_date)::date AS last_submit
+  FROM base GROUP BY k HAVING COUNT(*) >= %s
+),
+monthly AS (
+  SELECT k, json_agg(json_build_object('month', m, 'filed', n, 'certified', cert) ORDER BY m) AS months
+  FROM (
+    SELECT k, to_char(submit_date, 'YYYY-MM') AS m, COUNT(*) AS n, COUNT(*) FILTER (WHERE status = 'CERTIFIED') AS cert
+    FROM base WHERE k IN (SELECT k FROM emp) GROUP BY 1, 2
+  ) b GROUP BY k
+),
+titles AS (
+  SELECT k, json_agg(json_build_object('title', job_title, 'count', n) ORDER BY n DESC) AS titles
+  FROM (
+    SELECT k, job_title, COUNT(*) AS n,
+           ROW_NUMBER() OVER (PARTITION BY k ORDER BY COUNT(*) DESC, job_title) AS rn
+    FROM base WHERE job_title IS NOT NULL AND k IN (SELECT k FROM emp) GROUP BY 1, 2
+  ) t WHERE rn <= 8 GROUP BY k
+)
+SELECT e.name, e.first_letter, e.total, e.certified, e.denied, e.withdrawn, e.pending,
+       e.first_submit, e.last_submit, m.months, COALESCE(t.titles, '[]'::json) AS titles
+FROM emp e JOIN monthly m USING (k) LEFT JOIN titles t USING (k)
+ORDER BY e.total DESC
+"""
+
+
+@router.get("/employer-stats")
+async def get_employer_stats(
+    min_cases: int = Query(25, ge=10, le=1000, description="Minimum filings since March 2024"),
+    conn=Depends(get_postgres_connection),
+):
+    """
+    Aggregate PERM stats per employer (filings since March 2024), used to build
+    static employer pages. Cached for 6 hours.
+    """
+    cached = employer_stats_cache.get(min_cases)
+    if cached and (datetime.now() - cached[0]).total_seconds() < EMPLOYER_STATS_CACHE_TIMEOUT:
+        return cached[1]
+
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cursor:
+            cursor.execute(EMPLOYER_STATS_SQL, (min_cases,))
+            rows = cursor.fetchall()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error retrieving employer stats: {str(e)}")
+
+    employers = []
+    for row in rows:
+        row = dict(row)
+        row["first_submit"] = row["first_submit"].isoformat()
+        row["last_submit"] = row["last_submit"].isoformat()
+        employers.append(row)
+
+    result = {
+        "generated_at": datetime.now().isoformat(),
+        "min_cases": min_cases,
+        "employers": employers,
+    }
+    employer_stats_cache[min_cases] = (datetime.now(), result)
+    return result
+
+
 @router.get("/dashboard")
 async def get_dashboard_data(
     days: int = Query(30, ge=1, le=365, description="Number of days to include in data"),
